@@ -1,0 +1,91 @@
+# Development environment: postgres + api + worker + web.
+#
+#   docker compose up --build
+#
+# Nothing else is required for V1 — no broker, no cache, no orchestrator.
+name: tesseract-si
+
+services:
+  postgres:
+    # pgvector image so semantic search turns itself on; plain postgres also works
+    # and the app degrades to full-text search.
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tesseract}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tesseract}
+      POSTGRES_DB: ${POSTGRES_DB:-tesseract_si}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tesseract} -d ${POSTGRES_DB:-tesseract_si}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    working_dir: /srv
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tesseract}:${POSTGRES_PASSWORD:-tesseract}@postgres:5432/${POSTGRES_DB:-tesseract_si}
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tesseract}:${POSTGRES_PASSWORD:-tesseract}@postgres:5432/${POSTGRES_DB:-tesseract_si}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      # Platform-login redirect URIs are built from these, so they must be the URLs the
+      # operator's browser uses — not the in-network service names.
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+      WEB_BASE_URL: ${WEB_BASE_URL:-http://localhost:3000}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tesseract}:${POSTGRES_PASSWORD:-tesseract}@postgres:5432/${POSTGRES_DB:-tesseract_si}
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+        NEXT_PUBLIC_WS_BASE_URL: ${NEXT_PUBLIC_WS_BASE_URL:-ws://localhost:8000}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
